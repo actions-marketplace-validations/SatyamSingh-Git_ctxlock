@@ -33,7 +33,7 @@ Two lines matter:
 - **`fetch-depth: 0`.** `actions/checkout` clones only the latest commit by default, and ctxlock needs the base commit to compare against. Without the history, the check stops with `base ref <sha> not found — in GitHub Actions use actions/checkout with fetch-depth: 0`.
 - **`pull-requests: write`.** This lets the Action post its comment. Without it, the result appears in the job summary only.
 
-`@v0` moves to each 0.x release. To take updates only when you choose, use `@v0.1.0`, or a commit SHA, which no one can move.
+`@v0` moves to each 0.x release. To take updates only when you choose, use `@v0.2.0`, or a commit SHA, which no one can move.
 
 The Action builds ctxlock from its own source on the runner (Node 22, `npm ci`, `npm run build`), then reads your checkout. Node 22 stays on the `PATH` for later steps in the same job; a step that needs another version should set it up again. It never writes to your repository, and nothing it reads is sent anywhere. The pull request comment is the only thing it posts.
 
@@ -49,10 +49,11 @@ The Action builds ctxlock from its own source on the runner (Node 22, `npm ci`, 
 | `eval` | `auto` | `false` never runs the behavioral check, even with credentials |
 | `fail-on-regression` | `'false'` | `'true'` fails the check on a gated regression (see [evals](evals.md#reading-the-result)) |
 | `claude-code-version` | `2.1.292` | The Claude Code version installed for the behavioral check |
+| `sarif` | `'false'` | `'true'` uploads `lint`'s findings to GitHub code scanning. The workflow needs `security-events: write`. See [Code scanning](#code-scanning) |
 
 | Output | Meaning |
 |---|---|
-| `exit-code` | `0` clean, `1` must-fix issues, `2` could not run, including a crash |
+| `exit-code` | `0` clean, `1` must-fix issues, `2` could not run, including a crash. Empty on a push that only uploads SARIF, where no diff runs ([code scanning](#code-scanning)) |
 | `eval-exit-code` | The behavioral check: `0` done, `1` a gated regression, `2` could not run. Empty when it did not run |
 
 ## The behavioral check
@@ -101,6 +102,60 @@ The comment starts with `### ctxlock · context check` and a status line (`❌ 2
 - the behavioral section, `### ctxlock · behavioral check`, when it ran: a table of probes with base and head results, whether the agent loaded the changed unit, the tokens per run, and the cost. Without credentials, a line saying it was skipped.
 
 Every path, name, owner and message from your repository is shown as code, so a file cannot use the comment to notify someone with `@name` (not even an owner the change needs), hide text, or load images. Line breaks in that text become spaces, so it cannot end the code early. When ctxlock cannot run, the comment gives the reason the same way. If it crashed before writing anything, the comment says so and the reason is in the job log; ctxlock's error output never goes into the comment.
+
+## Code scanning
+
+With `sarif: 'true'`, the Action also runs `ctxlock lint --format sarif` and uploads the result with `github/codeql-action/upload-sarif@v4`, category `ctxlock`. Findings then appear as code-scanning alerts in the repository's Security tab, and as annotations on the lines a pull request changes.
+
+```yaml
+on:
+  pull_request:
+  push:
+    branches: [main]   # code scanning compares pull requests with this analysis
+
+permissions:
+  contents: read
+  pull-requests: write
+  security-events: write   # for the upload
+  actions: read            # private repositories only, for the upload
+
+jobs:
+  context:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: SatyamSingh-Git/ctxlock@v0
+        with:
+          sarif: 'true'
+```
+
+- **The push to main matters.** Code scanning tells what a pull request introduces by comparing it with an analysis of the base branch. On a `push` event with `sarif` on and no base, the Action uploads only the SARIF: there is no diff, comment or behavioral check, and the job passes unless the SARIF could not be written. Any other event without a base, such as `workflow_dispatch` or `merge_group`, still could not run, so a misconfigured check stays red.
+- **Pull requests still pass or fail on `diff`, judged from the base branch.** The SARIF comes from `lint` on the pull request's own head, so the head's `ctxlock.yaml` decides which alerts show, never whether ctxlock's check passes.
+- **Code scanning adds a check of its own, "Code scanning results".** By default it fails on new `error` results. A `must` is an `error`, a `should` a `warning`, and an `info` a `note`.
+  - That usually agrees with ctxlock's check. It differs in four cases:
+    - **`fail-on-must` is `'false'`.**
+    - **The pull request changes `ctxlock.yaml`.** The SARIF uses the head's settings, while ctxlock's check uses the base's.
+    - **The pull request adds or changes a hook, MCP server or other execution config.** ctxlock's check fails on that (`L2-exec-config-changed`), but in `lint`'s SARIF each such item is an `L2-exec-config` note, so code scanning does not fail on it.
+    - **The base branch has no `ctxlock` analysis yet.** This is the case before the first push upload, or for a pull request into a branch that never runs the workflow on push. Code scanning then has nothing to compare the pull request with.
+  - The threshold, and whether that check is required, are set in the repository's code-scanning settings and rulesets.
+- **A finding stays one alert when it moves.** Each result's fingerprint is built from the key `diff` uses to decide what is new, plus the file:
+  - the rule;
+  - the unit, or the file when there is no unit;
+  - the hidden text's own fingerprint for L1, or else the message without numbers;
+  - then the file itself, so a finding in one file of a skill never takes over another file's alert.
+
+  Two identical findings in one file stay two alerts.
+- **Findings with no file in the repository are left out**, such as "no owners" when there is no `ctxlock.yaml`, or a generated file that is missing. They still appear in `lint`'s output and in the pull request comment.
+- **Where the upload cannot work, the Action warns instead of failing.** That covers pull requests from forks, which get a read-only token, private repositories without GitHub Code Security, and private repositories whose workflow leaves out `actions: read`.
+- **The upload step warns once per result**, "Calculated fingerprint of … but found existing inconsistent fingerprint value …". `upload-sarif` computes its own line hash, finds ctxlock's in the field it would fill, and keeps ctxlock's, which is what lets an alert survive a move. The warnings are noise, not a failure.
+- **In VS Code**, write the file with `npx ctxlock lint --format sarif > ctxlock.sarif` and open it with Microsoft's SARIF Viewer extension.
+
+This repository's own `self-test` workflow uploads this way. Its first upload, from a push to main on 2026-11-28, made an analysis with tool `ctxlock`, category `ctxlock` and 0 results, because `ctxlock lint .` is clean here. The pull-request side was checked on 2026-12-10, on a public scratch repository, [ctxlock-live-check](https://github.com/SatyamSingh-Git/ctxlock-live-check), set up as above:
+- a push to main gave an analysis with 2 results, an `L1-hidden-unicode` error and an `L10-owner` warning;
+- a pull request that added a U+202E on a new line failed ctxlock's check, and code scanning's "ctxlock" check failed with "1 new alert including 1 error", annotated on that line;
+- the two findings already on main were not counted as new.
 
 ## Pull requests from forks
 
